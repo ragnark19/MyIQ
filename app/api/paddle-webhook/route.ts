@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase/server'
 import crypto from 'crypto'
+import { unlockSession, paddleAmountToDecimal } from '@/lib/payments/unlock'
 
 const MAX_SIGNATURE_AGE_SECONDS = 300
 
@@ -68,98 +69,27 @@ export async function POST(request: NextRequest) {
       const transactionId = event.data.id
       const customData = event.data.custom_data || {}
       const sessionId = customData.sessionId
-      const customerEmail = event.data.customer?.email
-      const amount = event.data.details?.totals?.total
-      const currency = event.data.details?.totals?.currency_code || 'USD'
+      const currency = event.data.details?.totals?.currency_code || event.data.currency_code || 'USD'
+      const amount = paddleAmountToDecimal(event.data.details?.totals?.total, currency)
 
       if (!sessionId) {
-        console.error('No sessionId in webhook data')
-        return NextResponse.json({ error: 'Missing sessionId' }, { status: 400 })
+        // Not one of our test sessions (e.g. a simulated event). Acknowledge so Paddle doesn't retry.
+        console.warn('Webhook transaction without sessionId:', transactionId)
+        return NextResponse.json({ success: true, message: 'No sessionId, ignored' })
       }
 
-      const supabase = await createServiceClient()
+      // Paddle v2 webhooks carry customer_id, not the email; unlockSession
+      // falls back to the email the customer entered before checkout.
+      const result = await unlockSession({ sessionId, transactionId, amount, currency })
 
-      // Idempotency: check if this transaction was already processed
-      const { data: existingPayment } = await supabase
-        .from('payments')
-        .select('id')
-        .eq('paddle_transaction_id', transactionId)
-        .maybeSingle()
-
-      if (existingPayment) {
-        return NextResponse.json({ success: true, message: 'Already processed' })
+      if (!result.ok) {
+        console.error('Webhook unlock failed:', sessionId, transactionId, result.reason)
+        // 500 makes Paddle retry later; a missing session will never succeed, so don't retry that
+        const status = result.reason === 'session_not_found' ? 400 : 500
+        return NextResponse.json({ error: result.reason }, { status })
       }
 
-      // Verify session exists and is in 'completed' state (test finished, awaiting payment)
-      const { data: session, error: sessionFetchError } = await supabase
-        .from('test_sessions')
-        .select('id, status')
-        .eq('id', sessionId)
-        .single()
-
-      if (sessionFetchError || !session) {
-        console.error('Session not found for webhook:', sessionId)
-        return NextResponse.json({ error: 'Session not found' }, { status: 400 })
-      }
-
-      if (session.status === 'paid') {
-        return NextResponse.json({ success: true, message: 'Already paid' })
-      }
-
-      if (session.status !== 'completed') {
-        console.error('Session not in completed state:', sessionId, session.status)
-        return NextResponse.json({ error: 'Session not ready for payment' }, { status: 400 })
-      }
-
-      // Create payment record
-      const { error: paymentError } = await supabase
-        .from('payments')
-        .insert({
-          session_id: sessionId,
-          paddle_transaction_id: transactionId,
-          amount: parseFloat(amount) || 2.99,
-          currency,
-          status: 'completed',
-          customer_email: customerEmail,
-          paid_at: new Date().toISOString()
-        })
-
-      if (paymentError) {
-        console.error('Payment insert error:', paymentError)
-        return NextResponse.json({ error: 'Failed to create payment' }, { status: 500 })
-      }
-
-      // Update session status to paid
-      const { error: sessionError } = await supabase
-        .from('test_sessions')
-        .update({
-          status: 'paid',
-          email: customerEmail
-        })
-        .eq('id', sessionId)
-        .eq('status', 'completed')
-
-      if (sessionError) {
-        console.error('Session update error:', sessionError)
-        return NextResponse.json({ error: 'Failed to update session' }, { status: 500 })
-      }
-
-      // Generate certificate number
-      const certificateNumber = `MIQ-${new Date().getFullYear()}-${sessionId.slice(0, 8).toUpperCase()}`
-
-      const { error: certError } = await supabase
-        .from('certificates')
-        .insert({
-          session_id: sessionId,
-          certificate_number: certificateNumber,
-          generated_at: new Date().toISOString()
-        })
-
-      if (certError) {
-        console.error('Certificate insert error:', certError)
-      }
-
-      return NextResponse.json({ success: true })
+      return NextResponse.json({ success: true, alreadyProcessed: result.alreadyProcessed })
     }
 
     // Handle payment failed

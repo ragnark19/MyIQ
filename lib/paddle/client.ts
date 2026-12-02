@@ -12,6 +12,7 @@ declare global {
           customData?: Record<string, string>
           customer?: { email?: string }
         }) => void
+        close?: () => void
       }
     }
   }

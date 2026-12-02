@@ -31,6 +31,11 @@ export const adminLoginSchema = z.object({
   password: z.string().min(1).max(256),
 })
 
+export const confirmPaymentSchema = z.object({
+  sessionId: uuidSchema,
+  transactionId: z.string().regex(/^txn_[a-z0-9]{10,64}$/),
+})
+
 export const devBypassSchema = z.object({
   sessionId: uuidSchema,
   email: z.string().email().max(254).optional(),

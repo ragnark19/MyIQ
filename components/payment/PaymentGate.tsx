@@ -6,7 +6,7 @@ import Script from 'next/script'
 import Button from '@/components/ui/Button'
 import type { PaddleEvent } from '@/lib/paddle/client'
 import { updateSessionEmail } from '@/lib/actions/test'
-import { devBypassPayment } from '@/lib/actions/payment'
+import { devBypassPayment, confirmPayment, getSessionStatus } from '@/lib/actions/payment'
 
 interface PaymentGateProps {
   sessionId: string
@@ -19,7 +19,52 @@ export default function PaymentGate({ sessionId, onPaymentSuccess }: PaymentGate
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [paddleLoaded, setPaddleLoaded] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const [confirmSlow, setConfirmSlow] = useState(false)
   const sessionIdRef = useRef(sessionId)
+  const confirmStartedRef = useRef(false)
+
+  // After checkout: wait until the session is marked paid (by the webhook or by
+  // verifying the transaction with Paddle) before showing results. Going to the
+  // results page too early bounces the customer back to this payment screen.
+  const waitForUnlock = async (transactionId?: string) => {
+    if (confirmStartedRef.current) return
+    confirmStartedRef.current = true
+    setConfirming(true)
+    onPaymentSuccess?.()
+
+    const id = sessionIdRef.current
+    const startedAt = Date.now()
+
+    for (let attempt = 0; ; attempt++) {
+      // Ask the server to verify with Paddle directly (every few attempts)
+      if (transactionId && attempt % 3 === 0) {
+        try {
+          const res = await confirmPayment({ sessionId: id, transactionId })
+          if (res.success) break
+        } catch (err) {
+          console.error('confirmPayment failed:', err)
+        }
+      }
+
+      try {
+        const { status } = await getSessionStatus(id)
+        if (status === 'paid') break
+      } catch (err) {
+        console.error('getSessionStatus failed:', err)
+      }
+
+      if (Date.now() - startedAt > 20000) setConfirmSlow(true)
+      await new Promise((r) => setTimeout(r, Date.now() - startedAt > 60000 ? 10000 : 2000))
+    }
+
+    try {
+      window.Paddle?.Checkout.close?.()
+    } catch {
+      // overlay may already be closed
+    }
+    router.push(`/results/${id}`)
+  }
 
   const initializePaddle = () => {
     if (typeof window !== 'undefined' && window.Paddle && !paddleLoaded) {
@@ -31,10 +76,9 @@ export default function PaymentGate({ sessionId, onPaymentSuccess }: PaymentGate
           token: process.env.NEXT_PUBLIC_PADDLE_CLIENT_TOKEN || 'test_token',
           eventCallback: (event: PaddleEvent) => {
             if (event.name === 'checkout.completed') {
-              onPaymentSuccess?.()
-              router.push(`/results/${sessionIdRef.current}`)
+              waitForUnlock(event.data?.transaction_id)
             }
-            if (event.name === 'checkout.closed') {
+            if (event.name === 'checkout.closed' && !confirmStartedRef.current) {
               setIsLoading(false)
             }
           }
@@ -98,6 +142,27 @@ export default function PaymentGate({ sessionId, onPaymentSuccess }: PaymentGate
       setError('Unable to open checkout. Please try again.')
       setIsLoading(false)
     }
+  }
+
+  if (confirming) {
+    return (
+      <div className="max-w-md w-full bg-white rounded-3xl shadow-2xl p-8 text-center">
+        <div className="w-12 h-12 border-4 border-primary-200 border-t-primary-600 rounded-full animate-spin mx-auto mb-6" />
+        <h1 className="text-2xl font-bold text-gray-900 mb-2">Payment received</h1>
+        <p className="text-gray-600">Unlocking your results, this usually takes a few seconds…</p>
+        {confirmSlow && (
+          <p className="text-sm text-gray-500 mt-6">
+            This is taking longer than usual. Please keep this page open; it will continue
+            automatically. You can also bookmark{' '}
+            <a href={`/results/${sessionId}`} className="text-primary-600 underline break-all">
+              your results link
+            </a>{' '}
+            and come back later. If anything goes wrong, contact support@myiq.is and we&apos;ll sort
+            it out right away.
+          </p>
+        )}
+      </div>
+    )
   }
 
   return (
